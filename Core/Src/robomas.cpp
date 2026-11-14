@@ -50,6 +50,13 @@ void RoboMaster::updateFeedback(const uint8_t *can_data) {
   current_velocity = (float)new_speed_raw;
   current_torque = new_torque_raw; // 名前修正済み
   temperature = new_temp;
+  last_feedback_time = HAL_GetTick();
+  if (new_temp != 0) {
+    is_m2006 = false;
+    zero_temp_count = 0;
+  } else if (zero_temp_count < 50) {
+    if (++zero_temp_count >= 50) is_m2006 = true; // 50 回連続で温度 0 -> M2006
+  }
 
   // 3. 累積角度の計算処理
   if (is_first_update) {
@@ -67,10 +74,14 @@ void RoboMaster::updateFeedback(const uint8_t *can_data) {
 
   total_angle += (float)diff * DEG_PER_COUNT;
   last_angle_raw = angle_raw;
-  last_feedback_time = HAL_GetTick();
 }
 
 int16_t RoboMaster::calculate() {
+  last_output = calculateRaw();
+  return last_output;
+}
+
+int16_t RoboMaster::calculateRaw() {
   if (mode == 3)
     return 0;
 
@@ -106,6 +117,16 @@ int16_t RoboMaster::calculate() {
     final_current = std::max(-vel_pid.output_limit,
                              std::min(current_setpoint, vel_pid.output_limit));
   }
+  // NaN / Inf (不正な目標値や PID 発散) は出力 0 にして PID をリセット
+  // (クランプだけだと NaN が -上限 になってしまう)
+  if (!std::isfinite(final_current)) {
+    vel_pid.reset();
+    pos_pid.reset();
+    return 0;
+  }
+  // ESC の受付範囲でクランプ (PID の output_limit が大きすぎても範囲外を送らない)
+  float lim = (float)currentLimit();
+  final_current = std::max(-lim, std::min(final_current, lim));
   return (int16_t)final_current;
 }
 
@@ -123,6 +144,7 @@ void RoboMaster::resetSetpoint() {
 
 // ★追加: 新しい目標値を設定し、5回(10ms)で到達するようにstepを計算
 void RoboMaster::updateTarget(float new_target) {
+  if (!std::isfinite(new_target)) return; // 不正な目標値は無視
   target = new_target;
   // (目標 - 現在) / 5回
   // これにより、次の10ms間に5回の2ms周期で徐々に接近する

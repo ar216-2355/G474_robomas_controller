@@ -28,9 +28,20 @@ public:
   bool is_first_update = true; // 初回受信フラグ
   uint32_t last_feedback_time = 0;
 
+  // 種類判定: C610 (M2006) は温度を返さない (常に 0)。C620 (M3508) は温度を返す
+  bool is_m2006 = false;
+  uint16_t zero_temp_count = 0;
+
+  int16_t last_output = 0; // 直近に ESC へ送った電流指令 (raw)
+
+  bool isOnline(uint32_t now) const { return last_feedback_time != 0 && now - last_feedback_time < 100; }
+  // ESC が受け付ける電流指令の範囲: C620 ±16384 (±20 A), C610 ±10000 (±10 A)
+  int16_t currentLimit() const { return is_m2006 ? 10000 : 16384; }
+
   // メソッド宣言
   void updateFeedback(const uint8_t *can_data);
-  int16_t calculate();
+  int16_t calculate();     // calculateRaw() の結果を last_output に記録して返す
+  int16_t calculateRaw();
 
   // ★追加: 初期化メソッド
   void init(uint8_t id);

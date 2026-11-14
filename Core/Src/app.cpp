@@ -4,7 +4,6 @@
 #include "my_LED.hpp"
 #include "robomas.hpp"
 #include "switch.hpp"
-#include "usb_handler.hpp"
 #include "usb_packet.hpp" // PC側と共通のヘッダ (pack(1)対応済み前提)
 #include "usbd_cdc_if.h"
 #include <cstring> // memcpy
@@ -25,6 +24,131 @@ extern RingBuffer<CanFrame, 64> can3_rx_buffer;
 
 // 内部状態フラグ
 static bool is_system_running = false;
+static bool is_panel_host = false; // CMD_HOST_HELLO を受けた (操作パネル接続中)
+
+// ============================================================
+// USB 送信
+//   複数のパケットを 1 回の CDC 転送にまとめる (以前は連続で CDC_Transmit_FS を
+//   呼んでいたため、2 つ目以降が BUSY で捨てられていた)。
+//   送信中のバッファには触らないよう 2 面で交互に使う。
+//   PC (ROS2) 接続時に流れるのは従来どおり 0x5A5A と 0xCACA のパケットだけ。
+// ============================================================
+static uint8_t usb_buf[2][512];
+static uint16_t usb_len[2];
+static uint8_t usb_fill = 0; // 組み立て中の面 (もう片方は送信中かもしれない)
+
+static uint16_t sum16(const void *p, size_t n) {
+  uint16_t s = 0;
+  const uint8_t *b = (const uint8_t *)p;
+  while (n--) s += *b++;
+  return s;
+}
+
+static bool usb_put(const void *pkt, uint16_t n) {
+  uint16_t &len = usb_len[usb_fill];
+  if (len + n > sizeof(usb_buf[0])) return false;
+  memcpy(&usb_buf[usb_fill][len], pkt, n);
+  len += n;
+  return true;
+}
+
+static void put_feedback() {
+  static USBFeedbackPacket fb_pkt;
+  memset(&fb_pkt, 0, sizeof(fb_pkt));
+  fb_pkt.header = 0x5A5A;
+  fb_pkt.system_state = (uint8_t)CurrentSystemState;
+  fb_pkt.pid_configured_mask = pid_configured_mask; // ★ハンドシェイク用
+  for (int i = 0; i < 16; i++) {
+    fb_pkt.motors[i].angle = motors[i].total_angle;
+    fb_pkt.motors[i].velocity = motors[i].current_velocity;
+    fb_pkt.motors[i].torque = motors[i].current_torque;
+    fb_pkt.motors[i].temp = motors[i].temperature;
+  }
+  fb_pkt.checksum = sum16(&fb_pkt, sizeof(fb_pkt) - 2);
+  usb_put(&fb_pkt, sizeof(fb_pkt));
+}
+
+static void put_ext_status(uint32_t now, uint8_t flags) {
+  static ExtStatusPacket e;
+  memset(&e, 0, sizeof(e));
+  e.header = EXT_STATUS_HEADER;
+  e.version = 1;
+  e.system_state = (uint8_t)CurrentSystemState;
+  e.flags = flags;
+  e.pid_configured_mask = pid_configured_mask;
+  for (int i = 0; i < 16; i++) {
+    if (motors[i].isOnline(now)) e.online_mask |= (uint16_t)(1u << i);
+    if (motors[i].is_m2006) e.m2006_mask |= (uint16_t)(1u << i);
+    e.mode[i] = motors[i].mode;
+    e.setpoint[i] = motors[i].current_setpoint;
+    e.output[i] = motors[i].last_output;
+  }
+  memcpy(e.bus, CAN_GetBusStat(), sizeof(e.bus));
+  e.can3_lost = can3_lost;
+  e.can3_n_ids = can3_n_ids;
+  e.checksum = sum16(&e, sizeof(e) - 2);
+  usb_put(&e, sizeof(e));
+}
+
+// 変化した CAN3 ID を 1 ID あたり最大 50 Hz で送る
+static void put_can3_entries(uint32_t now) {
+  static uint8_t rr = 0;
+  int n = can3_n_ids;
+  for (int k = 0; k < n; k++) {
+    int i = (rr + k) % n;
+    Can3Slot &s = can3_tab[i];
+    if (!s.dirty || now - s.sent_ms < 20) continue;
+    Can3EntryPacket e;
+    if (usb_len[usb_fill] + sizeof(e) > sizeof(usb_buf[0])) { rr = (uint8_t)i; return; }
+    HAL_NVIC_DisableIRQ(FDCAN3_IT0_IRQn);
+    e.header = CAN3_ENTRY_HEADER;
+    e.slot = (uint8_t)i; e.id = s.id; e.dlc = s.dlc;
+    memcpy(e.data, s.data, 8);
+    e.count = s.count; e.ts_ms = s.ts_ms;
+    s.dirty = 0;
+    HAL_NVIC_EnableIRQ(FDCAN3_IT0_IRQn);
+    e.checksum = sum16(&e, sizeof(e) - 2);
+    usb_put(&e, sizeof(e));
+    s.sent_ms = now;
+  }
+  if (n) rr = (uint8_t)((rr + 1) % n);
+}
+
+static void USB_Service(uint32_t now, uint8_t ext_flags, bool panel) {
+  static uint32_t last_fb = 0, last_ext = 0;
+
+  if (now - last_fb >= 10) {
+    put_feedback();
+    last_fb = now;
+    Update_Mode_LEDs(); // LED更新 (制御モード表示など)
+  }
+
+  if (panel) {
+    if (now - last_ext >= 50) { put_ext_status(now, ext_flags); last_ext = now; }
+    put_can3_entries(now);
+    CanFrame f;
+    while (can3_rx_buffer.pop(f)) { } // パネルは ID テーブルを使うので転送はしない
+  } else {
+    // PC (ROS2) へは CAN3 の受信フレームを 0xCACA で転送 (入る分だけ。残りは次回)
+    CanFrame rx_frame;
+    while (usb_len[usb_fill] + sizeof(USBCanForwardPacket) <= sizeof(usb_buf[0]) &&
+           can3_rx_buffer.pop(rx_frame)) {
+      USBCanForwardPacket forward_pkt;
+      forward_pkt.header = 0xCACA;
+      forward_pkt.can_id = rx_frame.id;
+      forward_pkt.dlc = rx_frame.dlc;
+      memcpy(forward_pkt.data, rx_frame.data, 8);
+      forward_pkt.checksum = sum16(&forward_pkt, sizeof(forward_pkt) - 2);
+      usb_put(&forward_pkt, sizeof(forward_pkt));
+    }
+  }
+
+  // 前の転送が終わっていれば送る (終わっていなければ次のループで)
+  if (usb_len[usb_fill] && CDC_Transmit_FS(usb_buf[usb_fill], usb_len[usb_fill]) == USBD_OK) {
+    usb_fill ^= 1;
+    usb_len[usb_fill] = 0;
+  }
+}
 
 void Send_All_Motor_Zero() {
   // 既存の Send_All_Motor_Commands が motors[i].calculate()
@@ -62,8 +186,8 @@ void App_Init() {
 // メインループ
 // ============================================================
 void App_Loop() {
-  static uint32_t last_motor_tx_time = 0;
   static uint32_t last_control_time = 0;
+  static uint32_t last_bus_poll_time = 0;
 
   static bool prev_sw_start = false;
   static bool is_first_loop = true;
@@ -163,61 +287,22 @@ void App_Loop() {
   }
 
   // ------------------------------------------------------------
-  // 4. USBフィードバック送信 - 10ms
+  // 4. USB 送信 (フィードバック 10 ms、CAN3 転送、操作パネル用拡張)
   // ------------------------------------------------------------
-  if (now - last_motor_tx_time >= 10) {
-    static USBFeedbackPacket fb_pkt;
-    memset(&fb_pkt, 0, sizeof(fb_pkt));
-
-    fb_pkt.header = 0x5A5A;
-    fb_pkt.system_state = (uint8_t)CurrentSystemState;
-    fb_pkt.pid_configured_mask = pid_configured_mask; // ★ハンドシェイク用
-
-    // モーター情報を詰める
-    for (int i = 0; i < 16; i++) {
-      fb_pkt.motors[i].angle = motors[i].total_angle;
-      fb_pkt.motors[i].velocity = motors[i].current_velocity;
-      fb_pkt.motors[i].torque = motors[i].current_torque;
-      fb_pkt.motors[i].temp = motors[i].temperature;
-    }
-
-    // チェックサム計算 (PC側と合わせる)
-    uint16_t sum = 0;
-    uint8_t *p = (uint8_t *)&fb_pkt;
-    for (size_t i = 0; i < sizeof(USBFeedbackPacket) - 2; i++)
-      sum += p[i];
-    fb_pkt.checksum = sum;
-
-    CDC_Transmit_FS((uint8_t *)&fb_pkt, sizeof(USBFeedbackPacket));
-
-    last_motor_tx_time = now;
-
-    // LED更新 (制御モード表示など)
-    Update_Mode_LEDs();
+  if (now - last_bus_poll_time >= 10) {
+    CAN_PollBus(now);
+    last_bus_poll_time = now;
   }
-
-  CanFrame rx_frame;
-	// pop() 自体が成功(true)か失敗/空(false)を返すので、これで「空でないかの確認」と「取り出し」を同時に行えます。
-	if (can3_rx_buffer.pop(rx_frame)) {
-		USBCanForwardPacket forward_pkt;
-
-		forward_pkt.header = 0xCACA; // usb_packet.hpp の定義に合わせる
-		forward_pkt.can_id = rx_frame.id;
-		forward_pkt.dlc    = rx_frame.dlc;
-		memcpy(forward_pkt.data, rx_frame.data, 8);
-
-		// チェックサム計算
-		uint16_t sum = 0;
-		uint8_t *p = (uint8_t *)&forward_pkt;
-		// checksum フィールド（最後の2バイト）を除いたサイズで計算
-		for (size_t i = 0; i < sizeof(USBCanForwardPacket) - 2; i++) {
-		  sum += p[i];
-		}
-		forward_pkt.checksum = sum;
-
-		// USB経由でPCへ送信
-		CDC_Transmit_FS((uint8_t *)&forward_pkt, sizeof(USBCanForwardPacket));
-	}
+  {
+    bool start_sw_on = raw_sw_start;
+    uint8_t ext_flags = (uint8_t)((is_system_running ? EXTF_RUNNING : 0) |
+                                  (start_sw_on ? EXTF_START_SW : 0) |
+                                  (sw_emergency_on ? EXTF_EMS : 0) |
+                                  (is_pc_emergency_req ? EXTF_PC_EMERGENCY : 0) |
+                                  ((start_sw_on && !is_system_running) ? EXTF_NEED_SW_CYCLE : 0));
+    USB_Service(now, ext_flags, !is_pc_timeout && is_panel_host);
+  }
+  if (is_pc_timeout) is_panel_host = false;
 
   // ------------------------------------------------------------
   // 5. USBデータ受信処理
@@ -273,6 +358,12 @@ void App_Loop() {
 		break;
 	  case CMD_RESET_EMERGENCY:
 		is_pc_emergency_req = false;
+		break;
+	  case CMD_HOST_HELLO:
+		is_panel_host = (pkt.payload.hello.host_type == 1);
+		break;
+	  case CMD_CAN3_CLEAR:
+		CAN3_Clear();
 		break;
 	  case CMD_SEND_CAN: {
 		// 外部定義されているFDCAN3のハンドルを呼び出す
