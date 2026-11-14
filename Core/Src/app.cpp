@@ -348,7 +348,16 @@ void App_Loop() {
 		// DRIVEモード中のみ、目標値を更新
 		if (is_system_running) {
 		  for (int i = 0; i < 16; i++) {
-			motors[i].mode = pkt.payload.drive[i].mode;
+			uint8_t new_mode = pkt.payload.drive[i].mode;
+			if (new_mode > 3) new_mode = 3;
+			if (new_mode != motors[i].mode) {
+			  // モード切替: 前のモードの目標値 (rpm / deg / 電流) を引き継がないよう
+			  // 現在値から始め直す (位置制御なら現在角度、速度・電流なら 0)
+			  motors[i].mode = new_mode;
+			  motors[i].vel_pid.reset();
+			  motors[i].pos_pid.reset();
+			  motors[i].resetSetpoint();
+			}
 			motors[i].updateTarget(pkt.payload.drive[i].target);
 		  }
 		}

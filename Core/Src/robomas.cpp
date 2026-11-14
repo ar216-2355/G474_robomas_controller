@@ -33,9 +33,9 @@ void RoboMaster::setPID(const PIDConfig &cfg) {
   pos_pid.i_limit = cfg.position_i_limit;
   pos_pid.output_limit = cfg.position_output_limit;
 
-  // 設定変更時はリセット推奨
-  vel_pid.reset();
-  pos_pid.reset();
+  // 積分値はリセットしない (駆動中にゲインを調整しても出力が跳ねないように)。
+  // 新しい i_limit へのクランプは次の compute() で行われる。
+  // DRIVE 開始時とモード切替時には app.cpp でリセットしている。
 }
 
 void RoboMaster::updateFeedback(const uint8_t *can_data) {
