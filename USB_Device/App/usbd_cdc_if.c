@@ -271,24 +271,35 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
   /* USER CODE BEGIN 6 */
 	uint32_t len = *Len;
 
-	  // 1. バッファ溢れ防止（もし変なサイズが来たらリセット）
-	  if (RxPacketLen + len > sizeof(USBCtrlPacket)) {
-	      RxPacketLen = 0;
-	  }
+	  // ヘッダ(0xA5, 0xA5)を起点にバイト単位で同期を取りながら結合する。
+	  // バイト数だけを数えて85バイトごとに区切る方式だと、一度でも
+	  // 境界がズレると（USBパケットの分割位置がずれる等）二度と
+	  // 正しいパケットに復帰できなかったため、常にヘッダ位置を
+	  // 探索し直すことでズレを自己修復できるようにする。
+	  for (uint32_t i = 0; i < len; i++) {
+	      uint8_t byte = Buf[i];
 
-	  // 2. 受信データを結合用バッファの後ろに追記する
-	  //    (64バイト + 21バイト = 85バイト に復元する作業)
-	  memcpy(&RxPacketBuffer[RxPacketLen], Buf, len);
-	  RxPacketLen += len;
-
-	  // 3. 必要なサイズ（85バイト）溜まったら、メイン処理に渡す
-	  if (RxPacketLen == sizeof(USBCtrlPacket)) {
-	      if (is_new_data_ready == 0) {
-	          memcpy(&USB_Next_Data, RxPacketBuffer, sizeof(USBCtrlPacket));
-	          is_new_data_ready = 1; // 準備完了！
+	      if (RxPacketLen == 0 && byte != 0xA5) {
+	          // ヘッダ1バイト目として不適格 -> 読み捨てて同期を取り直す
+	          continue;
 	      }
-	      // 次のためにリセット
-	      RxPacketLen = 0;
+	      if (RxPacketLen == 1 && byte != 0xA5) {
+	          // ヘッダ2バイト目が不一致 -> このバイトは破棄し、次のバイトから再探索
+	          RxPacketLen = 0;
+	          continue;
+	      }
+
+	      RxPacketBuffer[RxPacketLen++] = byte;
+
+	      // 必要なサイズ（85バイト）溜まったら、メイン処理に渡す
+	      if (RxPacketLen == sizeof(USBCtrlPacket)) {
+	          if (is_new_data_ready == 0) {
+	              memcpy(&USB_Next_Data, RxPacketBuffer, sizeof(USBCtrlPacket));
+	              is_new_data_ready = 1; // 準備完了！
+	          }
+	          // 次のパケットのためにリセット（チェックサム不一致でも再同期して続行）
+	          RxPacketLen = 0;
+	      }
 	  }
 
 	  // 次のデータ受信を開始
