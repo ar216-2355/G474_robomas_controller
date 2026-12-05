@@ -22,7 +22,6 @@
 #include "usbd_cdc_if.h"
 
 /* USER CODE BEGIN INCLUDE */
-#include "usb_packet.hpp"
 #include <string.h>
 /* USER CODE END INCLUDE */
 
@@ -32,9 +31,10 @@
 
 /* USER CODE BEGIN PV */
 /* Private variables ---------------------------------------------------------*/
-// 実体定義 (externなし)
-USBCtrlPacket USB_Next_Data;
-volatile uint8_t is_new_data_ready = 0;
+// 受信リングバッファ (USB 割り込みで書き込み、メインループの app.cpp が読む)
+uint8_t usb_rx_ring[USB_RX_RING_SIZE];
+volatile uint32_t usb_rx_head = 0, usb_rx_tail = 0;
+volatile uint32_t usb_rx_overflow = 0;
 /* USER CODE END PV */
 
 /** @addtogroup STM32_USB_OTG_DEVICE_LIBRARY
@@ -97,12 +97,6 @@ uint8_t UserRxBufferFS[APP_RX_DATA_SIZE];
 uint8_t UserTxBufferFS[APP_TX_DATA_SIZE];
 
 /* USER CODE BEGIN PRIVATE_VARIABLES */
-volatile uint8_t RxBuffer[sizeof(USBCtrlPacket)];
-volatile uint8_t is_data_received = 0;
-
-// 【追加】分割データを結合するための一時バッファとカウンタ
-uint8_t RxPacketBuffer[sizeof(USBCtrlPacket)]; // 結合用バッファ
-uint32_t RxPacketLen = 0;                      // 現在溜まっているサイズ
 /* USER CODE END PRIVATE_VARIABLES */
 
 /**
@@ -270,38 +264,13 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
 {
   /* USER CODE BEGIN 6 */
 	uint32_t len = *Len;
-
-	  // ヘッダ(0xA5, 0xA5)を起点にバイト単位で同期を取りながら結合する。
-	  // バイト数だけを数えて85バイトごとに区切る方式だと、一度でも
-	  // 境界がズレると（USBパケットの分割位置がずれる等）二度と
-	  // 正しいパケットに復帰できなかったため、常にヘッダ位置を
-	  // 探索し直すことでズレを自己修復できるようにする。
+	  // フレームの組み立ては app.cpp (プロトコル v3、可変長) で行う。ここではリングバッファに積むだけ
 	  for (uint32_t i = 0; i < len; i++) {
-	      uint8_t byte = Buf[i];
-
-	      if (RxPacketLen == 0 && byte != 0xA5) {
-	          // ヘッダ1バイト目として不適格 -> 読み捨てて同期を取り直す
-	          continue;
-	      }
-	      if (RxPacketLen == 1 && byte != 0xA5) {
-	          // ヘッダ2バイト目が不一致 -> このバイトは破棄し、次のバイトから再探索
-	          RxPacketLen = 0;
-	          continue;
-	      }
-
-	      RxPacketBuffer[RxPacketLen++] = byte;
-
-	      // 必要なサイズ（85バイト）溜まったら、メイン処理に渡す
-	      if (RxPacketLen == sizeof(USBCtrlPacket)) {
-	          if (is_new_data_ready == 0) {
-	              memcpy(&USB_Next_Data, RxPacketBuffer, sizeof(USBCtrlPacket));
-	              is_new_data_ready = 1; // 準備完了！
-	          }
-	          // 次のパケットのためにリセット（チェックサム不一致でも再同期して続行）
-	          RxPacketLen = 0;
-	      }
+	      uint32_t next = usb_rx_head + 1;
+	      if (next - usb_rx_tail > USB_RX_RING_SIZE) { usb_rx_overflow++; break; }
+	      usb_rx_ring[usb_rx_head % USB_RX_RING_SIZE] = Buf[i];
+	      usb_rx_head = next;
 	  }
-
 	  // 次のデータ受信を開始
 	  USBD_CDC_SetRxBuffer(&hUsbDeviceFS, &Buf[0]);
 	  USBD_CDC_ReceivePacket(&hUsbDeviceFS);

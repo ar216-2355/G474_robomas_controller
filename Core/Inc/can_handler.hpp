@@ -1,38 +1,62 @@
 #pragma once
-#include "main.h" // HALドライバやFDCANハンドルのために必要
+#include "main.h" // HAL / FDCAN handles
 #include "fdcan.h"
 #include "ring_buffer.hpp"
-#include "usb_packet.hpp"
+#include "rbm_protocol.h"
 
-// リングバッファに保存するデータ型
+#define CAN_BUS_COUNT 3
+
+// CAN1 / CAN2: RoboMaster ESCs (feedback 0x201-0x208, commands 0x200 / 0x1FF) plus any other device.
+// CAN3: any device. Every bus can send and receive other frames.
+
+// received frame for the host (bus = 1..3)
 struct CanFrame {
     uint32_t id;
+    uint8_t  bus;
+    uint8_t  flags;   // RBM_CANF_EXT | RBM_CANF_RTR
     uint8_t  dlc;
     uint8_t  data[8];
+    uint32_t ts_ms;
 };
 
-// 外部からアクセスできるリングバッファの実体
-extern RingBuffer<CanFrame, 64> can3_rx_buffer;
+// frames received on any bus except RoboMaster feedback (filled by the RX interrupt)
+extern RingBuffer<CanFrame, 128> can_rx_buffer;
 
-// 関数宣言
 void CAN_Init();
-void Send_All_Motor_Commands(); // 定期的に呼ぶ
-void CAN_Transmit_Safe(FDCAN_HandleTypeDef *hfdcan, uint32_t id, uint8_t* data, uint8_t len);
+// ESC current command frame (0x200 / 0x1FF) on CAN1 / CAN2, from the 1 kHz control interrupt
+void CAN_SendMotorFrame(uint8_t bus, uint32_t id, const uint8_t *data);
 
-// ---- CAN3 ID テーブル (操作パネル用)。割り込みで更新される ----
-struct Can3Slot {
-    uint32_t id;          // CAN ID | CAN3_ID_EXT | CAN3_ID_RTR
+// queue a frame for transmission (main loop context). false: rejected (reserved ID) or queue full
+bool CAN_Send(uint8_t bus, uint32_t id, uint8_t flags, const uint8_t *data, uint8_t dlc);
+void CAN_ServiceTx();                    // moves queued frames into the TX FIFOs (call every loop)
+bool CAN_IsReservedId(uint8_t bus, uint32_t id, uint8_t flags);
+
+// E-stop broadcast on CAN1-3 (standard ID, DLC 1, data 00): 0x000 while stopped, 0x001 while released.
+// Sent every CAN_ESTOP_PERIOD_MS and immediately when the state changes. Host requests for these IDs are refused.
+#define CAN_ID_ESTOP          0x000u
+#define CAN_ID_ESTOP_RELEASE  0x001u
+#define CAN_ESTOP_PERIOD_MS   100u
+void CAN_SetEStop(bool stopped, uint32_t now);   // main loop, every iteration
+
+// ---- ID table for the panel (RX and TX of all buses). Updated from the RX interrupt and the main loop ----
+struct CanSlot {
+    uint32_t id;
+    uint8_t  bus;         // 1..3
+    uint8_t  flags;       // RBM_CANF_EXT | RBM_CANF_RTR | RBM_CANF_TX
     uint8_t  dlc;
     uint8_t  data[8];
     uint32_t count, ts_ms;
-    uint8_t  dirty;       // 未送信の更新あり
-    uint32_t sent_ms;     // 最後にパネルへ送った時刻
+    uint8_t  dirty;       // changed since it was last sent to the panel
+    uint32_t sent_ms;
 };
-extern Can3Slot can3_tab[CAN3_MAX_IDS];
-extern volatile uint8_t can3_n_ids;
-extern volatile uint32_t can3_lost;
-extern volatile uint32_t can_rx_count[3]; // CAN1, CAN2, CAN3
+extern CanSlot can_tab[CAN_MAX_IDS];
+extern volatile uint8_t can_n_ids;
 
-void CAN3_Clear();
-void CAN_PollBus(uint32_t now);          // 10 ms ごと
+void CAN_Clear(uint8_t bus_mask);        // bit0 CAN1 .. bit2 CAN3, 0 = all
+void CAN_PollBus(uint32_t now);          // every 10 ms
 const CanBusStat *CAN_GetBusStat();      // [0] CAN1 [1] CAN2 [2] CAN3
+
+// is this a RoboMaster feedback frame consumed by the motor objects? (bus 1/2, std data 0x201-0x208)
+static inline bool CAN_IsMotorFeedback(uint8_t bus, uint32_t id, uint8_t flags) {
+    return (bus == 1 || bus == 2) && !(flags & (RBM_CANF_EXT | RBM_CANF_RTR)) && id >= 0x201 && id <= 0x208;
+}

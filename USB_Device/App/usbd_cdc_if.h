@@ -52,6 +52,7 @@
 #define APP_RX_DATA_SIZE  2048
 #define APP_TX_DATA_SIZE  2048
 /* USER CODE BEGIN EXPORTED_DEFINES */
+#define USB_RX_RING_SIZE 4096u   /* power of two */
 
 /* USER CODE END EXPORTED_DEFINES */
 
@@ -94,6 +95,8 @@
 extern USBD_CDC_ItfTypeDef USBD_Interface_fops_FS;
 
 /* USER CODE BEGIN EXPORTED_VARIABLES */
+extern uint8_t usb_rx_ring[];
+extern volatile uint32_t usb_rx_head, usb_rx_tail, usb_rx_overflow;
 
 /* USER CODE END EXPORTED_VARIABLES */
 

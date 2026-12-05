@@ -1,393 +1,327 @@
+// Application: safety state machine, USB protocol v3 (frames, commands, telemetry), CAN service.
+// Joint control runs in the 1 kHz TIM6 interrupt (joint.cpp). Protocol: docs/protocol_v3.md
 #include "app.hpp"
 #include "can_handler.hpp"
+#include "joint.hpp"
 #include "main.h"
 #include "my_LED.hpp"
-#include "robomas.hpp"
-#include "switch.hpp"
-#include "usb_packet.hpp" // PC側と共通のヘッダ (pack(1)対応済み前提)
+#include "rbm_protocol.h"
+#include "tim.h"
 #include "usbd_cdc_if.h"
-#include <cstring> // memcpy
+#include <cstring>
 
-// ============================================================
-// グローバル変数
-// ============================================================
-RoboMaster motors[16];
 SystemState CurrentSystemState = STATE_READY;
-uint16_t pid_configured_mask = 0; // bit0=Motor1 ... bit15=Motor16
-bool is_pc_emergency_req = false;
 
-// USB受信データ (usbd_cdc_if.c等で定義)
-extern USBCtrlPacket USB_Next_Data;
-extern volatile uint8_t is_new_data_ready;
+static bool     is_system_running = false;
+static bool     host_emergency = false;       // RBM_EMERGENCY stop
+static uint8_t  host_type = 0;                // RBM_HOST_* (0 = none / not announced)
+static uint32_t last_host_ms = 0;             // last valid frame
 
-extern RingBuffer<CanFrame, 64> can3_rx_buffer;
-
-// 内部状態フラグ
-static bool is_system_running = false;
-static bool is_panel_host = false; // CMD_HOST_HELLO を受けた (操作パネル接続中)
+// debug (SWD)
+volatile uint32_t dbg_rx_frames, dbg_rx_crc, dbg_rx_len, dbg_nacks, dbg_tx_drop;
 
 // ============================================================
-// USB 送信
-//   複数のパケットを 1 回の CDC 転送にまとめる (以前は連続で CDC_Transmit_FS を
-//   呼んでいたため、2 つ目以降が BUSY で捨てられていた)。
-//   送信中のバッファには触らないよう 2 面で交互に使う。
-//   PC (ROS2) 接続時に流れるのは従来どおり 0x5A5A と 0xCACA のパケットだけ。
+// USB transmit: frames are collected in one buffer and sent as one CDC transfer; two buffers alternate
+// so the one being sent is never touched.
 // ============================================================
-static uint8_t usb_buf[2][512];
+static uint8_t  usb_buf[2][4096];
 static uint16_t usb_len[2];
-static uint8_t usb_fill = 0; // 組み立て中の面 (もう片方は送信中かもしれない)
+static uint8_t  usb_fill = 0;
 
-static uint16_t sum16(const void *p, size_t n) {
-  uint16_t s = 0;
-  const uint8_t *b = (const uint8_t *)p;
-  while (n--) s += *b++;
-  return s;
-}
+static uint16_t tx_room() { return (uint16_t)(sizeof(usb_buf[0]) - usb_len[usb_fill]); }
 
-static bool usb_put(const void *pkt, uint16_t n) {
-  uint16_t &len = usb_len[usb_fill];
-  if (len + n > sizeof(usb_buf[0])) return false;
-  memcpy(&usb_buf[usb_fill][len], pkt, n);
-  len += n;
+static bool frame_put(uint8_t type, const void *payload, uint16_t n) {
+  if ((uint32_t)n + RBM_OVERHEAD > tx_room()) { dbg_tx_drop++; return false; }
+  uint8_t *f = &usb_buf[usb_fill][usb_len[usb_fill]];
+  f[0] = RBM_SOF0; f[1] = RBM_SOF1; f[2] = type;
+  f[3] = (uint8_t)(n & 0xFF); f[4] = (uint8_t)(n >> 8);
+  if (n) memcpy(f + 5, payload, n);
+  uint16_t crc = rbm_crc16(0xFFFF, f + 2, 3u + n);
+  f[5 + n] = (uint8_t)(crc & 0xFF); f[6 + n] = (uint8_t)(crc >> 8);
+  usb_len[usb_fill] = (uint16_t)(usb_len[usb_fill] + n + RBM_OVERHEAD);
   return true;
 }
 
-static void put_feedback() {
-  static USBFeedbackPacket fb_pkt;
-  memset(&fb_pkt, 0, sizeof(fb_pkt));
-  fb_pkt.header = 0x5A5A;
-  fb_pkt.system_state = (uint8_t)CurrentSystemState;
-  fb_pkt.pid_configured_mask = pid_configured_mask; // ★ハンドシェイク用
-  for (int i = 0; i < 16; i++) {
-    fb_pkt.motors[i].angle = motors[i].total_angle;
-    fb_pkt.motors[i].velocity = motors[i].current_velocity;
-    fb_pkt.motors[i].torque = motors[i].current_torque;
-    fb_pkt.motors[i].temp = motors[i].temperature;
-  }
-  fb_pkt.checksum = sum16(&fb_pkt, sizeof(fb_pkt) - 2);
-  usb_put(&fb_pkt, sizeof(fb_pkt));
-}
-
-static void put_ext_status(uint32_t now, uint8_t flags) {
-  static ExtStatusPacket e;
-  memset(&e, 0, sizeof(e));
-  e.header = EXT_STATUS_HEADER;
-  e.version = 1;
-  e.system_state = (uint8_t)CurrentSystemState;
-  e.flags = flags;
-  e.pid_configured_mask = pid_configured_mask;
-  for (int i = 0; i < 16; i++) {
-    if (motors[i].isOnline(now)) e.online_mask |= (uint16_t)(1u << i);
-    if (motors[i].is_m2006) e.m2006_mask |= (uint16_t)(1u << i);
-    e.mode[i] = motors[i].mode;
-    e.setpoint[i] = motors[i].current_setpoint;
-    e.output[i] = motors[i].last_output;
-  }
-  memcpy(e.bus, CAN_GetBusStat(), sizeof(e.bus));
-  e.can3_lost = can3_lost;
-  e.can3_n_ids = can3_n_ids;
-  e.checksum = sum16(&e, sizeof(e) - 2);
-  usb_put(&e, sizeof(e));
-}
-
-// 変化した CAN3 ID を 1 ID あたり最大 50 Hz で送る
-static void put_can3_entries(uint32_t now) {
-  static uint8_t rr = 0;
-  int n = can3_n_ids;
-  for (int k = 0; k < n; k++) {
-    int i = (rr + k) % n;
-    Can3Slot &s = can3_tab[i];
-    if (!s.dirty || now - s.sent_ms < 20) continue;
-    Can3EntryPacket e;
-    if (usb_len[usb_fill] + sizeof(e) > sizeof(usb_buf[0])) { rr = (uint8_t)i; return; }
-    HAL_NVIC_DisableIRQ(FDCAN3_IT0_IRQn);
-    e.header = CAN3_ENTRY_HEADER;
-    e.slot = (uint8_t)i; e.id = s.id; e.dlc = s.dlc;
-    memcpy(e.data, s.data, 8);
-    e.count = s.count; e.ts_ms = s.ts_ms;
-    s.dirty = 0;
-    HAL_NVIC_EnableIRQ(FDCAN3_IT0_IRQn);
-    e.checksum = sum16(&e, sizeof(e) - 2);
-    usb_put(&e, sizeof(e));
-    s.sent_ms = now;
-  }
-  if (n) rr = (uint8_t)((rr + 1) % n);
-}
-
-static void USB_Service(uint32_t now, uint8_t ext_flags, bool panel) {
-  static uint32_t last_fb = 0, last_ext = 0;
-
-  if (now - last_fb >= 10) {
-    put_feedback();
-    last_fb = now;
-    Update_Mode_LEDs(); // LED更新 (制御モード表示など)
-  }
-
-  if (panel) {
-    if (now - last_ext >= 50) { put_ext_status(now, ext_flags); last_ext = now; }
-    put_can3_entries(now);
-    CanFrame f;
-    while (can3_rx_buffer.pop(f)) { } // パネルは ID テーブルを使うので転送はしない
-  } else {
-    // PC (ROS2) へは CAN3 の受信フレームを 0xCACA で転送 (入る分だけ。残りは次回)
-    CanFrame rx_frame;
-    while (usb_len[usb_fill] + sizeof(USBCanForwardPacket) <= sizeof(usb_buf[0]) &&
-           can3_rx_buffer.pop(rx_frame)) {
-      USBCanForwardPacket forward_pkt;
-      forward_pkt.header = 0xCACA;
-      forward_pkt.can_id = rx_frame.id;
-      forward_pkt.dlc = rx_frame.dlc;
-      memcpy(forward_pkt.data, rx_frame.data, 8);
-      forward_pkt.checksum = sum16(&forward_pkt, sizeof(forward_pkt) - 2);
-      usb_put(&forward_pkt, sizeof(forward_pkt));
-    }
-  }
-
-  // 前の転送が終わっていれば送る (終わっていなければ次のループで)
+static void usb_flush() {
   if (usb_len[usb_fill] && CDC_Transmit_FS(usb_buf[usb_fill], usb_len[usb_fill]) == USBD_OK) {
     usb_fill ^= 1;
     usb_len[usb_fill] = 0;
   }
 }
 
-void Send_All_Motor_Zero() {
-  // 既存の Send_All_Motor_Commands が motors[i].calculate()
-  // を使って送信しているなら、 一時的にモードを強制的に「電流制御(0) &
-  // 目標0」にして計算させるのが一番安全で確実です。
-
-  // 1. 現在の状態をバックアップ (必要なら)
-  // 今回は「停止時」に呼ばれる関数なので、バックアップせずとも
-  // モータークラスの状態を「脱力」にしてしまって問題ありません。
-
-  for (int i = 0; i < 16; i++) {
-    motors[i].mode = 3;   // 無効モード
-    motors[i].target = 0; // 電流 0
-  }
-
-  // 2. 通常の送信関数を呼ぶ
-  // これにより calculate() が 0 を返し、それがCANで送信されます。
-  Send_All_Motor_Commands();
+static void nack(uint8_t type, int reason, uint16_t detail) {
+  if (!reason) return;
+  rbm_nack_t n = { type, (uint8_t)reason, detail };
+  dbg_nacks++;
+  frame_put(RBM_NACK, &n, sizeof(n));
 }
 
 // ============================================================
-// アプリケーション初期化
+// commands
+// ============================================================
+static void dispatch(uint8_t type, const uint8_t *p, uint16_t len) {
+  last_host_ms = HAL_GetTick();
+  switch (type) {
+  case RBM_HELLO: {
+    rbm_hello_t h;
+    if (len < sizeof(h)) { nack(type, RBM_NACK_BAD_LENGTH, len); break; }
+    memcpy(&h, p, sizeof(h));
+    host_type = (h.host == RBM_HOST_PANEL || h.host == RBM_HOST_PC) ? h.host : 0;
+    break;
+  }
+  case RBM_JOINT_CONFIG: {
+    rbm_joint_config_t c;
+    if (len != sizeof(c)) { nack(type, RBM_NACK_BAD_LENGTH, len); break; }
+    memcpy(&c, p, sizeof(c));
+    nack(type, Joint_Configure(c), c.joint);
+    break;
+  }
+  case RBM_JOINT_GAINS: {
+    rbm_joint_gains_t g;
+    if (len != sizeof(g)) { nack(type, RBM_NACK_BAD_LENGTH, len); break; }
+    memcpy(&g, p, sizeof(g));
+    nack(type, Joint_SetGains(g), g.joint);
+    break;
+  }
+  case RBM_JOINT_STREAM: {
+    rbm_stream_hdr_t h;
+    if (len < sizeof(h)) { nack(type, RBM_NACK_BAD_LENGTH, len); break; }
+    memcpy(&h, p, sizeof(h));
+    if (len != sizeof(h) + h.n * sizeof(rbm_stream_item_t)) { nack(type, RBM_NACK_BAD_LENGTH, len); break; }
+    for (int i = 0; i < h.n; i++) {
+      rbm_stream_item_t it;
+      memcpy(&it, p + sizeof(h) + i * sizeof(it), sizeof(it));
+      nack(type, Joint_Stream(it.joint, it.mode, it.value, it.vlim * 0.001f), it.joint);
+    }
+    break;
+  }
+  case RBM_TRAJ_POINTS: {
+    uint16_t detail = 0;
+    int r = Traj_Points(p, len, &detail);
+    nack(type, r, detail);
+    break;
+  }
+  case RBM_TRAJ_CANCEL: {
+    rbm_traj_cancel_t c;
+    if (len != sizeof(c)) { nack(type, RBM_NACK_BAD_LENGTH, len); break; }
+    memcpy(&c, p, sizeof(c));
+    Traj_Cancel(c.traj_id);
+    break;
+  }
+  case RBM_SET_MODE: {
+    rbm_mode_hdr_t h;
+    if (len < sizeof(h)) { nack(type, RBM_NACK_BAD_LENGTH, len); break; }
+    memcpy(&h, p, sizeof(h));
+    if (len != sizeof(h) + h.n * sizeof(rbm_mode_item_t)) { nack(type, RBM_NACK_BAD_LENGTH, len); break; }
+    for (int i = 0; i < h.n; i++) {
+      rbm_mode_item_t it;
+      memcpy(&it, p + sizeof(h) + i * sizeof(it), sizeof(it));
+      nack(type, Joint_SetMode(it.joint, it.mode), it.joint);
+    }
+    break;
+  }
+  case RBM_EMERGENCY: {
+    if (len < 1) { nack(type, RBM_NACK_BAD_LENGTH, len); break; }
+    host_emergency = p[0] != 0;
+    break;
+  }
+  case RBM_CAN_SEND: {
+    rbm_can_send_t c;
+    if (len != sizeof(c)) { nack(type, RBM_NACK_BAD_LENGTH, len); break; }
+    memcpy(&c, p, sizeof(c));
+    if (CAN_IsReservedId(c.bus, c.id, c.flags)) nack(type, RBM_NACK_RESERVED_ID, (uint16_t)c.id);
+    CAN_Send(c.bus, c.id, c.flags, c.data, c.dlc);    // counts the rejection / drop in the bus statistics
+    break;
+  }
+  case RBM_LED_PLAY: {
+    if (len != 16) { nack(type, RBM_NACK_BAD_LENGTH, len); break; }
+    LED_Play(p, HAL_GetTick());
+    break;
+  }
+  case RBM_CAN_CLEAR: {
+    CAN_Clear(len ? p[0] : 0);
+    break;
+  }
+  default:
+    break;
+  }
+}
+
+// frame parser over the USB receive ring (usbd_cdc_if.c)
+static uint8_t  rx_frame[RBM_MAX_PAYLOAD + RBM_OVERHEAD];
+static uint32_t rx_n = 0, rx_need = 0;
+
+static void usb_receive() {
+  while (usb_rx_tail != usb_rx_head) {
+    uint8_t b = usb_rx_ring[usb_rx_tail % USB_RX_RING_SIZE];
+    usb_rx_tail++;
+    if (rx_n == 0) { if (b == RBM_SOF0) rx_frame[rx_n++] = b; continue; }
+    if (rx_n == 1) {
+      if (b == RBM_SOF1) rx_frame[rx_n++] = b;
+      else rx_n = (b == RBM_SOF0) ? 1 : 0;
+      continue;
+    }
+    rx_frame[rx_n++] = b;
+    if (rx_n == RBM_HEADER_SIZE) {
+      uint16_t len = (uint16_t)(rx_frame[3] | (rx_frame[4] << 8));
+      if (len > RBM_MAX_PAYLOAD) { dbg_rx_len++; rx_n = 0; continue; }
+      rx_need = len + RBM_OVERHEAD;
+    }
+    if (rx_n >= RBM_HEADER_SIZE && rx_n == rx_need) {
+      uint16_t len = (uint16_t)(rx_need - RBM_OVERHEAD);
+      uint16_t crc = (uint16_t)(rx_frame[5 + len] | (rx_frame[6 + len] << 8));
+      if (rbm_crc16(0xFFFF, rx_frame + 2, 3u + len) == crc) {
+        dbg_rx_frames++;
+        dispatch(rx_frame[2], rx_frame + 5, len);
+      } else {
+        dbg_rx_crc++;
+      }
+      rx_n = 0;
+    }
+  }
+}
+
+// ============================================================
+// telemetry
+// ============================================================
+static void put_state(uint8_t flags) {
+  static uint8_t buf[sizeof(rbm_state_hdr_t) + RBM_JOINTS * sizeof(rbm_joint_state_t)];
+  rbm_state_hdr_t h;
+  memset(&h, 0, sizeof(h));
+  h.tick_ms = HAL_GetTick();
+  h.sys_state = (uint8_t)CurrentSystemState;
+  h.flags = flags;
+  h.online_mask = Joint_OnlineMask();
+  h.m2006_mask = Joint_M2006Mask();
+  h.configured_mask = Joint_ConfiguredMask();
+  h.version = RBM_VERSION;
+  rbm_joint_state_t js[RBM_JOINTS];
+  h.n = (uint8_t)Joint_FillState(js);
+  memcpy(buf, &h, sizeof(h));
+  memcpy(buf + sizeof(h), js, h.n * sizeof(rbm_joint_state_t));
+  frame_put(RBM_STATE, buf, (uint16_t)(sizeof(h) + h.n * sizeof(rbm_joint_state_t)));
+}
+
+static void put_traj_status() {
+  rbm_traj_status_t st[RBM_TRAJ_SLOTS];
+  Traj_FillStatus(st);
+  frame_put(RBM_TRAJ_STATUS, st, sizeof(st));
+}
+
+static void put_bus_status() {
+  rbm_bus_status_t b;
+  memcpy(b.bus, CAN_GetBusStat(), sizeof(b.bus));
+  b.can_n_ids = can_n_ids;
+  frame_put(RBM_BUS_STATUS, &b, sizeof(b));
+}
+
+// changed ID table entries, at most 50 Hz per entry
+static void put_can_entries(uint32_t now) {
+  static uint8_t rr = 0;
+  int n = can_n_ids;
+  for (int k = 0; k < n; k++) {
+    int i = (rr + k) % n;
+    CanSlot &s = can_tab[i];
+    if (!s.dirty || now - s.sent_ms < 20) continue;
+    if (tx_room() < sizeof(rbm_can_entry_t) + RBM_OVERHEAD) { rr = (uint8_t)i; return; }
+    rbm_can_entry_t e;
+    __disable_irq();
+    e.slot = (uint8_t)i; e.bus = s.bus; e.flags = s.flags; e.dlc = s.dlc; e.id = s.id;
+    memcpy(e.data, s.data, 8);
+    e.count = s.count; e.ts_ms = s.ts_ms;
+    s.dirty = 0;
+    __enable_irq();
+    frame_put(RBM_CAN_ENTRY, &e, sizeof(e));
+    s.sent_ms = now;
+  }
+  if (n) rr = (uint8_t)((rr + 1) % n);
+}
+
+static void put_can_frames(uint8_t host) {
+  CanFrame f;
+  if (host != RBM_HOST_PC) { while (can_rx_buffer.pop(f)) { } return; }   // only the PC wants them
+  while (tx_room() >= sizeof(rbm_can_frame_t) + RBM_OVERHEAD && can_rx_buffer.pop(f)) {
+    rbm_can_frame_t c;
+    c.bus = f.bus; c.flags = f.flags; c.dlc = f.dlc; c.reserved = 0; c.id = f.id;
+    memcpy(c.data, f.data, 8);
+    c.ts_ms = f.ts_ms;
+    frame_put(RBM_CAN_FRAME, &c, sizeof(c));
+  }
+}
+
+// ============================================================
+// 1 kHz control interrupt
+// ============================================================
+extern "C" void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
+  if (htim->Instance == TIM6) Joint_ControlTick();
+}
+
 // ============================================================
 void App_Init() {
   CAN_Init();
-  Green_LED(0); // 消灯
-
-  // モーター初期化
-  for (int i = 0; i < 16; i++) {
-    motors[i].init(i + 1); // ID: 1-16
-  }
+  Joint_Init();
+  LED_Init();
+  Green_LED(0);
+  // TIM6: 170 MHz / 170 = 1 MHz, / 1000 = 1 kHz
+  __HAL_TIM_SET_AUTORELOAD(&htim6, 999);
+  HAL_TIM_Base_Start_IT(&htim6);
 }
 
-// ============================================================
-// メインループ
-// ============================================================
 void App_Loop() {
-  static uint32_t last_control_time = 0;
-  static uint32_t last_bus_poll_time = 0;
-
-  static bool prev_sw_start = false;
-  static bool is_first_loop = true;
-
-  static uint32_t last_pc_msg_time = HAL_GetTick();
-
+  static uint32_t last_state_ms = 0, last_bus_ms = 0, last_poll_ms = 0, last_led_ms = 0;
+  static bool prev_sw_start = false, first_loop = true;
   uint32_t now = HAL_GetTick();
 
   // ------------------------------------------------------------
-  // 1. 入力取得 & 状態遷移判定 (デッドマンスイッチ論理)
+  // 1. inputs and safety (dead-man start switch)
   // ------------------------------------------------------------
-  // ★修正1: 論理反転（GPIO_PIN_RESET つまり Low のときを ON(true) と判定する）
-  bool raw_sw_start = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_10) == GPIO_PIN_RESET);
+  bool sw_start = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_10) == GPIO_PIN_RESET);  // low = ON
+  if (first_loop) { prev_sw_start = sw_start; first_loop = false; }      // ON at power-up: ignore until OFF
+  bool ems = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_7) == GPIO_PIN_SET);       // high = emergency
+  bool host_lost = last_host_ms == 0 || now - last_host_ms > RBM_HOST_TIMEOUT_MS;
+  bool safety_ok = !ems && !host_emergency && !host_lost;
 
-  // ★追加:
-  // 起動時の安全ロック（マイコン起動時に既にスイッチがONだった場合、一度OFFにするまで無視する）
-  if (is_first_loop) {
-    prev_sw_start = raw_sw_start;
-    is_first_loop = false;
-  }
-
-  // EMS (PA7): 押すとHigh (Active High) と仮定
-  bool sw_emergency_on = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_7) == GPIO_PIN_SET);
-
-  bool is_pc_timeout = (now - last_pc_msg_time > 500);
-
-  // [安全条件] 全てクリアで駆動許可
-  bool is_safety_ok =
-      !sw_emergency_on && !is_pc_emergency_req && !is_pc_timeout;
-
-  // [設定条件] 全PID設定済み
-  bool is_config_ok = (pid_configured_mask == 0xFFFF);
-
-  // [状態遷移]
-  if (is_safety_ok && is_config_ok && raw_sw_start) {
-    // 全条件クリア + ボタン押下中 -> DRIVE
-    if (!is_system_running) {
-      if (raw_sw_start == true && prev_sw_start == false) {
-        // 立ち上がりエッジ (READY -> DRIVE)
-        for (int i = 0; i < 16; i++) {
-          motors[i].vel_pid.reset();
-          motors[i].pos_pid.reset();
-          // ★修正: ランプ用リセット (内部で target = current_setpoint = ...
-          // が行われる)
-          motors[i].resetSetpoint();
-        }
-        is_system_running = true;
-      }
-    }
+  if (safety_ok && sw_start) {
+    if (!is_system_running && !prev_sw_start) is_system_running = true;   // rising edge: READY -> DRIVE
   } else {
-    // 何か一つでもダメなら -> STOP (READY or EMERGENCY)
-    if (is_system_running) {
-      // 立ち下がりエッジ (DRIVE -> READY)
-      for (int i = 0; i < 16; i++) {
-        motors[i].mode = 0;   // 電流制御
-        motors[i].target = 0; // 脱力
-      }
-      is_system_running = false;
-    }
+    is_system_running = false;
   }
+  prev_sw_start = sw_start;
+  Joint_SetDrive(is_system_running);
+  if (ems) Joint_ForgetPositions();        // E-stop button: the position after its release is 0 again
+  if (host_lost) host_type = 0;
 
-  prev_sw_start = raw_sw_start;
+  // other devices on CAN1-3 stop together with the motors: physical E-stop, STOP from the host, host lost
+  CAN_SetEStop(!safety_ok, now);
+
+  if (!safety_ok) CurrentSystemState = STATE_EMERGENCY;
+  else if (is_system_running) CurrentSystemState = STATE_DRIVE;
+  else CurrentSystemState = STATE_READY;
 
   // ------------------------------------------------------------
-  // 2. CurrentSystemState 更新 (PC通知用)
+  // 2. USB receive / CAN
   // ------------------------------------------------------------
-  if (!is_safety_ok) {
-    CurrentSystemState = STATE_EMERGENCY; // 0
-    Green_LED(0);                         // 消灯
-  } else if (is_system_running) {
-    CurrentSystemState = STATE_DRIVE; // 2
-    Green_LED(1);                     // 点灯
-  } else {
-    CurrentSystemState = STATE_READY; // 1
-    // 点滅処理 (簡易)
-    if ((now % 1000) < 500)
-      Green_LED(1);
-    else
-      Green_LED(0);
+  usb_receive();
+  CAN_ServiceTx();
+  if (now - last_poll_ms >= 10) { CAN_PollBus(now); last_poll_ms = now; }
+
+  // ------------------------------------------------------------
+  // 3. telemetry
+  // ------------------------------------------------------------
+  if (now - last_state_ms >= 10) {
+    uint8_t flags = (uint8_t)((is_system_running ? RBM_SF_RUNNING : 0) | (sw_start ? RBM_SF_START_SW : 0) |
+                              (ems ? RBM_SF_EMS : 0) | (host_emergency ? RBM_SF_HOST_EMERGENCY : 0) |
+                              ((sw_start && !is_system_running) ? RBM_SF_NEED_SW_CYCLE : 0));
+    put_state(flags);
+    put_traj_status();
+    last_state_ms = now;
   }
-
-  // ------------------------------------------------------------
-  // 3. 制御周期 (PID & CAN) - 1ms or 2ms
-  // ------------------------------------------------------------
-  if (now - last_control_time >= 2) {
-    // 駆動中のみPID計算して送信
-    if (is_system_running) {
-      // 各モーターの .calculate() を呼んで CAN送信
-      Send_All_Motor_Commands();
-    } else {
-      // 停止中も念のためゼロを送り続けるか、送らないか
-      // 安全のため「電流0」を送り続けるのがRoboMasterでは推奨
-      // (通信タイムアウトでESCがエラーになるのを防ぐため)
-      Send_All_Motor_Zero();
-    }
-    last_control_time = now;
+  if (host_type == RBM_HOST_PANEL) {
+    if (now - last_bus_ms >= 50) { put_bus_status(); last_bus_ms = now; }
+    put_can_entries(now);
   }
+  put_can_frames(host_type);
+  usb_flush();
 
-  // ------------------------------------------------------------
-  // 4. USB 送信 (フィードバック 10 ms、CAN3 転送、操作パネル用拡張)
-  // ------------------------------------------------------------
-  if (now - last_bus_poll_time >= 10) {
-    CAN_PollBus(now);
-    last_bus_poll_time = now;
-  }
-  {
-    bool start_sw_on = raw_sw_start;
-    uint8_t ext_flags = (uint8_t)((is_system_running ? EXTF_RUNNING : 0) |
-                                  (start_sw_on ? EXTF_START_SW : 0) |
-                                  (sw_emergency_on ? EXTF_EMS : 0) |
-                                  (is_pc_emergency_req ? EXTF_PC_EMERGENCY : 0) |
-                                  ((start_sw_on && !is_system_running) ? EXTF_NEED_SW_CYCLE : 0));
-    USB_Service(now, ext_flags, !is_pc_timeout && is_panel_host);
-  }
-  if (is_pc_timeout) is_panel_host = false;
-
-  // ------------------------------------------------------------
-  // 5. USBデータ受信処理
-  // ------------------------------------------------------------
-  if (is_new_data_ready) {
-	USBCtrlPacket pkt;
-
-	// 割り込み禁止でコピー
-	__disable_irq();
-	memcpy(&pkt, &USB_Next_Data, sizeof(USBCtrlPacket));
-	is_new_data_ready = 0;
-	__enable_irq();
-
-	// ★★★ 修正: ここから下を追加・変更 ★★★
-
-	// チェックサムの計算
-	uint16_t sum = 0;
-	uint8_t *p = (uint8_t *)&pkt;
-	for (size_t i = 0; i < sizeof(USBCtrlPacket) - 2; i++) {
-	  sum += p[i];
-	}
-
-	// 1. ヘッダーが 0xA5A5 であること
-	// 2. チェックサムが一致していること
-	if (pkt.header == 0xA5A5 && pkt.checksum == sum) {
-
-	  // 正しいパケットを受信したときのみタイムアウトを更新
-	  last_pc_msg_time = HAL_GetTick();
-
-	  // コマンド処理
-	  switch (pkt.command_id) {
-	  case CMD_SET_PID: {
-		uint8_t id = pkt.payload.pid.motor_id; // 1-16
-		if (id >= 1 && id <= 16) {
-		  // PID設定反映
-		  motors[id - 1].setPID(pkt.payload.pid);
-		  // マスクビットを立てる
-		  pid_configured_mask |= (1 << (id - 1));
-		}
-		break;
-	  }
-	  case CMD_DRIVE_ALL:
-		// DRIVEモード中のみ、目標値を更新
-		if (is_system_running) {
-		  for (int i = 0; i < 16; i++) {
-			uint8_t new_mode = pkt.payload.drive[i].mode;
-			if (new_mode > 3) new_mode = 3;
-			if (new_mode != motors[i].mode) {
-			  // モード切替: 前のモードの目標値 (rpm / deg / 電流) を引き継がないよう
-			  // 現在値から始め直す (位置制御なら現在角度、速度・電流なら 0)
-			  motors[i].mode = new_mode;
-			  motors[i].vel_pid.reset();
-			  motors[i].pos_pid.reset();
-			  motors[i].resetSetpoint();
-			}
-			motors[i].updateTarget(pkt.payload.drive[i].target);
-		  }
-		}
-		break;
-	  case CMD_EMERGENCY_STOP:
-		is_pc_emergency_req = true;
-		break;
-	  case CMD_RESET_EMERGENCY:
-		is_pc_emergency_req = false;
-		break;
-	  case CMD_HOST_HELLO:
-		is_panel_host = (pkt.payload.hello.host_type == 1);
-		break;
-	  case CMD_CAN3_CLEAR:
-		CAN3_Clear();
-		break;
-	  case CMD_SEND_CAN: {
-		// 外部定義されているFDCAN3のハンドルを呼び出す
-		extern FDCAN_HandleTypeDef hfdcan3;
-
-		// can_handler.cpp にある安全な送信関数を使ってFDCAN3から送信
-		CAN_Transmit_Safe(
-			&hfdcan3,
-			pkt.payload.can_tx.can_id,
-			(uint8_t*)pkt.payload.can_tx.data,
-			pkt.payload.can_tx.dlc
-		);
-		break;
-	  }
-	  }
-	}
-  }
+  if (now - last_led_ms >= 10) { Update_Mode_LEDs(); last_led_ms = now; }
 }
