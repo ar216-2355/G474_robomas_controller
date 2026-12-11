@@ -237,9 +237,10 @@ static void put_can_entries(uint32_t now) {
   if (n) rr = (uint8_t)((rr + 1) % n);
 }
 
+// received frames go to every host (PC: ~/can_rx, panel: devices such as the iwashi motor boards)
 static void put_can_frames(uint8_t host) {
   CanFrame f;
-  if (host != RBM_HOST_PC) { while (can_rx_buffer.pop(f)) { } return; }   // only the PC wants them
+  if (host != RBM_HOST_PC && host != RBM_HOST_PANEL) { while (can_rx_buffer.pop(f)) { } return; }
   while (tx_room() >= sizeof(rbm_can_frame_t) + RBM_OVERHEAD && can_rx_buffer.pop(f)) {
     rbm_can_frame_t c;
     c.bus = f.bus; c.flags = f.flags; c.dlc = f.dlc; c.reserved = 0; c.id = f.id;
@@ -291,8 +292,9 @@ void App_Loop() {
   if (ems) Joint_ForgetPositions();        // E-stop button: the position after its release is 0 again
   if (host_lost) host_type = 0;
 
-  // other devices on CAN1-3 stop together with the motors: physical E-stop, STOP from the host, host lost
-  CAN_SetEStop(!safety_ok, now);
+  // other devices on CAN1-3 stop together with the motors: physical E-stop, STOP from the host, host lost;
+  // and they learn READY / DRIVE (iwashi boards drive only in DRIVE, like the motors)
+  CAN_SetEStop(!safety_ok, is_system_running, now);
 
   if (!safety_ok) CurrentSystemState = STATE_EMERGENCY;
   else if (is_system_running) CurrentSystemState = STATE_DRIVE;

@@ -149,15 +149,17 @@ bool CAN_Send(uint8_t bus, uint32_t id, uint8_t flags, const uint8_t *data, uint
     return true;
 }
 
-// ---- E-stop broadcast: 0x000 (stopped) / 0x001 (released), DLC 1, data 00, every 100 ms and at once on a change
-static int8_t   estop_state = -1;
+// ---- E-stop broadcast: 0x000 (stopped) / 0x001 (released; data 00 READY, 01 DRIVE), DLC 1,
+//      every 100 ms and at once on a change
+static int8_t   estop_state = -1;          // 1 stopped, 0 READY, 2 DRIVE
 static uint32_t estop_ms;
 static bool     estop_due[CAN_BUS_COUNT];
 
-void CAN_SetEStop(bool stopped, uint32_t now) {
+void CAN_SetEStop(bool stopped, bool drive, uint32_t now) {
     bool due = false;
-    if (estop_state != (stopped ? 1 : 0)) {
-        estop_state = stopped ? 1 : 0;
+    int8_t st = stopped ? 1 : (drive ? 2 : 0);
+    if (estop_state != st) {
+        estop_state = st;
         estop_ms = now;
         due = true;
     } else if (now - estop_ms >= CAN_ESTOP_PERIOD_MS) {
@@ -181,8 +183,8 @@ static void service_estop(int b, uint32_t need) {
     }
     __set_PRIMASK(pm);
     if (HAL_FDCAN_GetTxFifoFreeLevel(can_h[b]) < need) return;          // retry in the next loop
-    static const uint8_t d[1] = { 0x00 };
-    if (fifo_add(b, estop_state ? CAN_ID_ESTOP : CAN_ID_ESTOP_RELEASE, 0, d, 1, true)) estop_due[b] = false;
+    const uint8_t d[1] = { (uint8_t)(estop_state == 2 ? CAN_ESTOP_DRIVE : 0x00) };
+    if (fifo_add(b, estop_state == 1 ? CAN_ID_ESTOP : CAN_ID_ESTOP_RELEASE, 0, d, 1, true)) estop_due[b] = false;
 }
 
 void CAN_ServiceTx() {

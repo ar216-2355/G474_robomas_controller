@@ -76,7 +76,7 @@ A5 5A | type (1) | len (2) | payload (len) | crc (2)
 | 0x82 | TRAJ_STATUS | 10 ms | 4 本分の `rbm_traj_status_t`（id、状態、キューの点数と空き、経過時間） |
 | 0x83 | BUS_STATUS | 50 ms（パネル） | CAN1〜3 のエラーカウンタ・フレーム数 |
 | 0x84 | CAN_ENTRY | 変化時（パネル） | CAN1〜3 の ID 表（RX / TX、ロボマスの送受信も含む） |
-| 0x85 | CAN_FRAME | 受信時（PC） | 受信フレーム（CAN1/2 のロボマスのフィードバックを除く） |
+| 0x85 | CAN_FRAME | 受信時（PC・パネル） | 受信フレーム（CAN1/2 のロボマスのフィードバックを除く） |
 | 0x86 | NACK | 拒否時 | 拒否したメッセージの type、理由、詳細（関節番号・traj_id・点の番号） |
 
 ## 7. 例：4 隅のリフトを同じ軌道で

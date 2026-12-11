@@ -198,26 +198,8 @@ void Update_Mode_LEDs() {
     updateLEDs(led_pattern);
     }
 
-    // 2. システム状態用 緑LED (Green_LED)
-    switch (CurrentSystemState) {
-        case STATE_EMERGENCY:
-            // 非常停止: 完全消灯
-            Green_LED(0);
-            break;
-
-        case STATE_DRIVE:
-            // 駆動中: 常時点灯
-            Green_LED(1);
-            break;
-
-        case STATE_READY:
-        default:
-            // 準備中: ゆったりとした心拍点滅 (2秒に1回ピカッ)
-            if ((now % 2000) < 100) {
-                Green_LED(1);
-            } else {
-                Green_LED(0);
-            }
-            break;
-    }
+    // 2. システム状態用 緑LED (Green_LED): 鰯基板と同じ光り方
+    //    DRIVE = 常時点灯、READY・非常停止 = ゆっくり点滅 (0.5秒点灯・0.5秒消灯)
+    if (CurrentSystemState == STATE_DRIVE) Green_LED(1);
+    else Green_LED((now % 1000) < 500);
 }

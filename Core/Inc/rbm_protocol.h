@@ -66,12 +66,12 @@ enum {
   RBM_TRAJ_STATUS  = 0x82,   /* rbm_traj_status_t[RBM_TRAJ_SLOTS]               every 10 ms */
   RBM_BUS_STATUS   = 0x83,   /* rbm_bus_status_t                                every 50 ms, panel */
   RBM_CAN_ENTRY    = 0x84,   /* rbm_can_entry_t   ID table (RX + TX)            panel */
-  RBM_CAN_FRAME    = 0x85,   /* rbm_can_frame_t   received frames               PC */
+  RBM_CAN_FRAME    = 0x85,   /* rbm_can_frame_t   received frames               PC, panel */
   RBM_NACK         = 0x86,   /* rbm_nack_t        a command was (partly) rejected */
 };
 
 /* HELLO host kinds */
-#define RBM_HOST_PANEL  1   /* + BUS_STATUS, CAN_ENTRY */
+#define RBM_HOST_PANEL  1   /* + BUS_STATUS, CAN_ENTRY, CAN_FRAME */
 #define RBM_HOST_PC     2   /* + CAN_FRAME */
 
 /* joint modes */

@@ -31,12 +31,14 @@ bool CAN_Send(uint8_t bus, uint32_t id, uint8_t flags, const uint8_t *data, uint
 void CAN_ServiceTx();                    // moves queued frames into the TX FIFOs (call every loop)
 bool CAN_IsReservedId(uint8_t bus, uint32_t id, uint8_t flags);
 
-// E-stop broadcast on CAN1-3 (standard ID, DLC 1, data 00): 0x000 while stopped, 0x001 while released.
+// E-stop broadcast on CAN1-3 (standard ID, DLC 1): 0x000 (data 00) while stopped, 0x001 while released
+// with data 00 = READY / 01 = DRIVE (the start switch: RoboMaster motors and iwashi boards move only in DRIVE).
 // Sent every CAN_ESTOP_PERIOD_MS and immediately when the state changes. Host requests for these IDs are refused.
 #define CAN_ID_ESTOP          0x000u
 #define CAN_ID_ESTOP_RELEASE  0x001u
 #define CAN_ESTOP_PERIOD_MS   100u
-void CAN_SetEStop(bool stopped, uint32_t now);   // main loop, every iteration
+#define CAN_ESTOP_DRIVE       0x01u   // 0x001 data bit0
+void CAN_SetEStop(bool stopped, bool drive, uint32_t now);   // main loop, every iteration
 
 // ---- ID table for the panel (RX and TX of all buses). Updated from the RX interrupt and the main loop ----
 struct CanSlot {
